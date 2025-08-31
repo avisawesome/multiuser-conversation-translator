@@ -33,6 +33,7 @@ class WebVoiceTranslatorServer:
         self.is_server_running = False
         self.is_listening = False
         self.event_loop = None
+        self.websocket_thread = None
         
         # Queues for thread communication
         self.text_queue = queue.Queue()
@@ -235,38 +236,57 @@ class WebVoiceTranslatorServer:
         """Start the web server and WebSocket server"""
         try:
             port = int(self.port_entry.get())
+            websocket_port = port + 1000
+            
+            # Check if web directory exists
+            web_dir = os.path.join(os.path.dirname(__file__), 'web')
+            if not os.path.exists(web_dir):
+                messagebox.showerror("Directory Error", 
+                                   f"Web directory not found: {web_dir}")
+                return
             
             # Start HTTP server for serving web files
-            os.chdir('web')
+            os.chdir(web_dir)
             self.http_server = HTTPServer(('', port), SimpleHTTPRequestHandler)
             threading.Thread(target=self.http_server.serve_forever, daemon=True).start()
             os.chdir('..')
             
-            # Create new event loop for WebSocket server
+            # Start WebSocket server in a separate thread
             def start_websocket_server():
-                self.event_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(self.event_loop)
-                
-                # Start WebSocket server
-                start_server = websockets.serve(
-                    self.handle_websocket, 
-                    '', port + 1000,  # WebSocket on port+1000
-                    ping_interval=20,
-                    ping_timeout=10
-                )
-                
-                self.event_loop.run_until_complete(start_server)
-                self.event_loop.run_forever()
+                try:
+                    # Create new event loop for this thread
+                    self.event_loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(self.event_loop)
+                    
+                    # Create and start the WebSocket server
+                    async def run_server():
+                        self.websocket_server = await websockets.serve(
+                            self.handle_websocket,
+                            '',
+                            websocket_port,
+                            ping_interval=20,
+                            ping_timeout=10
+                        )
+                        await self.websocket_server.wait_closed()
+                    
+                    # Run the server
+                    self.event_loop.run_until_complete(run_server())
+                    
+                except Exception as e:
+                    self.server_queue.put(("error", f"WebSocket server error: {str(e)}"))
             
-            # Run WebSocket server in thread
-            threading.Thread(target=start_websocket_server, daemon=True).start()
+            # Start WebSocket server thread
+            self.websocket_thread = threading.Thread(target=start_websocket_server, daemon=True)
+            self.websocket_thread.start()
             
             self.is_server_running = True
             local_ip = self.get_local_ip()
             
-            self.server_queue.put(("started", {"port": port, "ip": local_ip}))
-            self.text_queue.put(("system", f"Server started on port {port}"))
+            self.server_queue.put(("started", {"port": port, "ip": local_ip, "ws_port": websocket_port}))
+            self.text_queue.put(("system", f"Server started on port {port}, WebSocket on {websocket_port}"))
             
+        except ValueError:
+            messagebox.showerror("Port Error", "Please enter a valid port number")
         except Exception as e:
             messagebox.showerror("Server Error", f"Could not start server: {str(e)}")
     
@@ -277,9 +297,15 @@ class WebVoiceTranslatorServer:
         
         try:
             async for message in websocket:
-                data = json.loads(message)
-                if data['type'] == 'message':
-                    await self.handle_client_message(websocket, data)
+                try:
+                    data = json.loads(message)
+                    if data['type'] == 'message':
+                        await self.handle_client_message(websocket, data)
+                except json.JSONDecodeError:
+                    print(f"Invalid JSON received: {message}")
+                except Exception as e:
+                    print(f"Error processing message: {e}")
+                    
         except websockets.exceptions.ConnectionClosed:
             pass
         except Exception as e:
@@ -321,33 +347,70 @@ class WebVoiceTranslatorServer:
     
     def send_to_clients_sync(self, message):
         """Send message to all connected clients (thread-safe)"""
-        if self.connected_clients and self.event_loop:
-            asyncio.run_coroutine_threadsafe(
-                self.send_to_clients(message),
-                self.event_loop
-            )
+        if self.connected_clients and self.event_loop and not self.event_loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.send_to_clients(message),
+                    self.event_loop
+                )
+            except Exception as e:
+                print(f"Error sending to clients: {e}")
     
     async def send_to_clients(self, message):
         """Send message to all connected clients"""
         if self.connected_clients:
-            await asyncio.gather(
-                *[client.send(json.dumps(message)) for client in self.connected_clients],
-                return_exceptions=True
-            )
+            # Create a copy of the set to avoid modification during iteration
+            clients = self.connected_clients.copy()
+            for client in clients:
+                try:
+                    await client.send(json.dumps(message))
+                except websockets.exceptions.ConnectionClosed:
+                    self.connected_clients.discard(client)
+                except Exception as e:
+                    print(f"Error sending to client: {e}")
+                    self.connected_clients.discard(client)
     
     def stop_server(self):
         """Stop the servers"""
         self.is_server_running = False
         
+        # Stop HTTP server
         if self.http_server:
-            self.http_server.shutdown()
-            self.http_server = None
+            try:
+                self.http_server.shutdown()
+                self.http_server.server_close()
+            except Exception as e:
+                print(f"Error stopping HTTP server: {e}")
+            finally:
+                self.http_server = None
         
-        if self.event_loop:
-            self.event_loop.call_soon_threadsafe(self.event_loop.stop)
-            self.event_loop = None
+        # Stop WebSocket server
+        if self.websocket_server and not self.websocket_server.is_serving():
+            try:
+                if self.event_loop and not self.event_loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        self.websocket_server.close(),
+                        self.event_loop
+                    )
+                    asyncio.run_coroutine_threadsafe(
+                        self.websocket_server.wait_closed(),
+                        self.event_loop
+                    )
+            except Exception as e:
+                print(f"Error stopping WebSocket server: {e}")
         
+        # Stop event loop
+        if self.event_loop and not self.event_loop.is_closed():
+            try:
+                self.event_loop.call_soon_threadsafe(self.event_loop.stop)
+            except Exception as e:
+                print(f"Error stopping event loop: {e}")
+        
+        # Clear clients
         self.connected_clients.clear()
+        self.websocket_server = None
+        self.event_loop = None
+        
         self.server_queue.put(("stopped", {}))
         self.text_queue.put(("system", "Server stopped"))
     
@@ -483,7 +546,8 @@ class WebVoiceTranslatorServer:
                 if msg_type == "started":
                     port = data["port"]
                     ip = data["ip"]
-                    self.server_status.config(text=f"Server running on port {port}", fg="green")
+                    ws_port = data["ws_port"]
+                    self.server_status.config(text=f"Server running on port {port} (WS: {ws_port})", fg="green")
                     self.url_label.config(text=f"Share this URL: http://{ip}:{port} (Click to copy)")
                     self.start_server_button.config(state=tk.DISABLED)
                     self.stop_server_button.config(state=tk.NORMAL)
@@ -500,6 +564,10 @@ class WebVoiceTranslatorServer:
                     self.start_button.config(state=tk.DISABLED)
                     self.client_count_label.config(text="Connected clients: 0")
                     self.status_label.config(text="Start server to begin", fg="blue")
+                
+                elif msg_type == "error":
+                    self.add_system_message(f"Server error: {data}")
+                    self.stop_server()
                 
                 elif msg_type == "client_connected":
                     self.client_count_label.config(text=f"Connected clients: {data}")
