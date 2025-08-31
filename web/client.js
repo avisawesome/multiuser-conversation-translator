@@ -61,7 +61,8 @@ class VoiceTranslatorClient {
     connect() {
         const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const port = parseInt(location.port) + 1000;
-        const wsUrl = `${protocol}//${location.hostname}:${port}/ws`;
+        // Fixed: Remove the '/ws' path since the server doesn't expect it
+        const wsUrl = `${protocol}//${location.hostname}:${port}`;
         
         this.ws = new WebSocket(wsUrl);
         

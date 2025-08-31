@@ -290,8 +290,8 @@ class WebVoiceTranslatorServer:
         except Exception as e:
             messagebox.showerror("Server Error", f"Could not start server: {str(e)}")
     
-    async def handle_websocket(self, websocket, path):
-        """Handle WebSocket connections"""
+    async def handle_websocket(self, websocket):
+        """Handle WebSocket connections - Fixed to not require path parameter"""
         self.connected_clients.add(websocket)
         self.server_queue.put(("client_connected", len(self.connected_clients)))
         
@@ -385,7 +385,7 @@ class WebVoiceTranslatorServer:
                 self.http_server = None
         
         # Stop WebSocket server
-        if self.websocket_server and not self.websocket_server.is_serving():
+        if self.websocket_server:
             try:
                 if self.event_loop and not self.event_loop.is_closed():
                     asyncio.run_coroutine_threadsafe(
